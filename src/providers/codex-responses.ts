@@ -1,0 +1,382 @@
+/**
+ * Client for the ChatGPT Codex backend (`/responses`), authenticated with the
+ * Codex CLI login stored in ~/.codex/auth.json.
+ */
+
+import { readFileSync, writeFileSync } from "node:fs";
+import { arch, release, type } from "node:os";
+import { join } from "node:path";
+import { fetch } from "undici";
+import { normalizeMessageContent, type ChatMessage } from "../lib/openai-compat.js";
+import { httpDispatcher } from "../lib/proxy.js";
+import type { ToolCall, Usage } from "./types.js";
+
+const OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token";
+const OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
+const CHATGPT_CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex";
+const OPENAI_API_BASE_URL = "https://api.openai.com/v1";
+
+// ─── Auth ────────────────────────────────────────────────────────────────────
+
+export interface CodexAuth {
+  apiKey: string | null;
+  accessToken: string | null;
+  refreshToken: string | null;
+  accountId: string | null;
+}
+
+function authPath(home: string): string {
+  return join(home, "auth.json");
+}
+
+function readJson(path: string): Record<string, unknown> | null {
+  try {
+    const data = JSON.parse(readFileSync(path, "utf-8")) as unknown;
+    return data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function loadCodexAuth(home: string): CodexAuth {
+  const raw = readJson(authPath(home)) ?? {};
+  const tokens = (raw.tokens as Record<string, unknown> | undefined) ?? {};
+  const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+  return {
+    apiKey: str(raw.OPENAI_API_KEY),
+    accessToken: str(tokens.access_token),
+    refreshToken: str(tokens.refresh_token),
+    accountId: str(tokens.account_id),
+  };
+}
+
+function jwtClaims(token: string): Record<string, unknown> | null {
+  try {
+    return JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf-8")) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function tokenExpired(token: string, skewSeconds = 120): boolean {
+  const exp = jwtClaims(token)?.exp;
+  return typeof exp === "number" && exp - skewSeconds < Date.now() / 1000;
+}
+
+/** Stable id of the ChatGPT user + workspace behind a credential directory. */
+export function codexIdentity(home: string): string | null {
+  const token = loadCodexAuth(home).accessToken;
+  const auth = token ? (jwtClaims(token)?.["https://api.openai.com/auth"] as Record<string, unknown> | undefined) : undefined;
+  const id = auth?.chatgpt_account_user_id ?? (auth?.chatgpt_user_id && `${String(auth.chatgpt_user_id)}:${String(auth.chatgpt_account_id)}`);
+  return typeof id === "string" && id ? id : null;
+}
+
+export function codexTokenState(home: string): "ok" | "expired" | "missing" {
+  const auth = loadCodexAuth(home);
+  if (auth.accessToken) return tokenExpired(auth.accessToken, 60) ? "expired" : "ok";
+  return auth.apiKey ? "ok" : "missing";
+}
+
+async function refreshCodexAuth(home: string, auth: CodexAuth): Promise<CodexAuth> {
+  if (!auth.refreshToken) return auth;
+  const resp = await fetch(OAUTH_TOKEN_URL, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+    body: new URLSearchParams({
+      client_id: OAUTH_CLIENT_ID,
+      grant_type: "refresh_token",
+      refresh_token: auth.refreshToken,
+      scope: "openid profile email",
+    }),
+    signal: AbortSignal.timeout(30_000),
+    dispatcher: httpDispatcher(),
+  });
+  if (!resp.ok) throw new Error(`Codex token refresh failed: ${resp.status} ${(await resp.text()).slice(0, 300)}`);
+  const data = (await resp.json()) as Record<string, unknown>;
+  const access = typeof data.access_token === "string" ? data.access_token : null;
+  if (!access) return auth;
+  const refresh = typeof data.refresh_token === "string" && data.refresh_token ? data.refresh_token : auth.refreshToken;
+
+  // Write back so the Codex CLI keeps working with the rotated refresh token.
+  const raw = readJson(authPath(home)) ?? {};
+  const tokens: Record<string, unknown> = {
+    ...((raw.tokens as Record<string, unknown> | undefined) ?? {}),
+    access_token: access,
+    refresh_token: refresh,
+  };
+  if (typeof data.id_token === "string") tokens.id_token = data.id_token;
+  raw.tokens = tokens;
+  raw.last_refresh = new Date().toISOString();
+  writeFileSync(authPath(home), JSON.stringify(raw, null, 2) + "\n", { encoding: "utf-8", mode: 0o600 });
+  return { ...auth, accessToken: access, refreshToken: refresh };
+}
+
+export interface CodexCredentials {
+  baseUrl: string;
+  token: string;
+  accountId: string | null;
+}
+
+/**
+ * Credentials for one account. `refreshable` is false for directories owned by another tool
+ * (the ctc store): refreshing there would rotate a refresh token that tool still holds.
+ */
+export async function getCodexCredentials(home: string, opts: { refreshable: boolean; force?: boolean }): Promise<CodexCredentials> {
+  let auth = loadCodexAuth(home);
+  if (auth.accessToken && (opts.force || tokenExpired(auth.accessToken))) {
+    if (!opts.refreshable) throw new CodexHttpError(401, `access token in ${home} expired; log this account in again (e.g. \`ctc login\`)`);
+    auth = await refreshCodexAuth(home, auth);
+  }
+  if (auth.accessToken) return { baseUrl: CHATGPT_CODEX_BASE_URL, token: auth.accessToken, accountId: auth.accountId };
+  if (auth.apiKey) return { baseUrl: OPENAI_API_BASE_URL, token: auth.apiKey, accountId: null };
+  throw new Error(`Codex is not logged in (no tokens in ${authPath(home)}); run \`codex login\``);
+}
+
+// ─── Local Codex CLI metadata ────────────────────────────────────────────────
+
+export interface CodexModelInfo {
+  slug: string;
+  defaultEffort: string | null;
+  efforts: string[];
+  instructions: string | null;
+}
+
+export function readCodexModels(home: string): { clientVersion: string | null; models: CodexModelInfo[] } {
+  const raw = readJson(join(home, "models_cache.json"));
+  const models = Array.isArray(raw?.models) ? (raw!.models as Record<string, unknown>[]) : [];
+  return {
+    clientVersion: typeof raw?.client_version === "string" ? raw.client_version : null,
+    models: models
+      .filter((m) => typeof m.slug === "string")
+      .map((m) => ({
+        slug: m.slug as string,
+        defaultEffort: typeof m.default_reasoning_level === "string" ? m.default_reasoning_level : null,
+        efforts: Array.isArray(m.supported_reasoning_levels)
+          ? (m.supported_reasoning_levels as Record<string, unknown>[])
+              .map((l) => l.effort)
+              .filter((e): e is string => typeof e === "string")
+          : [],
+        instructions:
+          typeof (m.model_messages as Record<string, unknown> | undefined)?.instructions_template === "string"
+            ? ((m.model_messages as Record<string, unknown>).instructions_template as string)
+            : null,
+      })),
+  };
+}
+
+/** Top-level `model` / `model_reasoning_effort` from ~/.codex/config.toml. */
+export function readCodexConfigDefaults(home: string): { model: string | null; effort: string | null } {
+  let text = "";
+  try {
+    text = readFileSync(join(home, "config.toml"), "utf-8");
+  } catch {
+    return { model: null, effort: null };
+  }
+  const top = text.split(/^\s*\[/m)[0];
+  const get = (key: string) => new RegExp(`^\\s*${key}\\s*=\\s*"([^"]*)"`, "m").exec(top)?.[1] || null;
+  return { model: get("model"), effort: get("model_reasoning_effort") };
+}
+
+// ─── Request payload ─────────────────────────────────────────────────────────
+
+function contentParts(content: unknown): Record<string, unknown>[] {
+  if (content == null) return [];
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  if (Array.isArray(content)) {
+    return content.filter((p): p is Record<string, unknown> => typeof p === "object" && p !== null);
+  }
+  if (typeof content === "object") return [content as Record<string, unknown>];
+  return [{ type: "text", text: String(content) }];
+}
+
+function imageUrl(part: Record<string, unknown>): string | null {
+  const image = part.image_url;
+  if (typeof image === "string") return image;
+  if (image && typeof image === "object" && typeof (image as Record<string, unknown>).url === "string") {
+    return (image as Record<string, unknown>).url as string;
+  }
+  return null;
+}
+
+function messageField(message: ChatMessage, key: string): unknown {
+  const raw = message as Record<string, unknown>;
+  return raw[key] ?? (raw.model_extra as Record<string, unknown> | undefined)?.[key];
+}
+
+function stringifyArgs(args: unknown): string {
+  if (typeof args === "string") return args;
+  try {
+    return JSON.stringify(args ?? {});
+  } catch {
+    return "{}";
+  }
+}
+
+export function messagesToCodexInput(messages: ChatMessage[]): Record<string, unknown>[] {
+  const input: Record<string, unknown>[] = [];
+  for (const message of messages) {
+    if (message.role === "tool") {
+      const callId = messageField(message, "tool_call_id") ?? messageField(message, "call_id");
+      if (typeof callId === "string" && callId) {
+        input.push({ type: "function_call_output", call_id: callId, output: normalizeMessageContent(message.content) });
+        continue;
+      }
+    }
+
+    const role = message.role === "system" || message.role === "developer"
+      ? "developer"
+      : message.role === "assistant" ? "assistant" : "user";
+    const content: Record<string, unknown>[] = [];
+    for (const part of contentParts(message.content)) {
+      if ((part.type === "text" || part.type === "input_text" || part.type === "output_text") && typeof part.text === "string") {
+        content.push({ type: role === "assistant" ? "output_text" : "input_text", text: part.text });
+      } else if ((part.type === "image_url" || part.type === "input_image") && role === "user") {
+        const url = imageUrl(part);
+        if (url) content.push({ type: "input_image", image_url: url });
+      }
+    }
+    if (content.length) input.push({ type: "message", role, content });
+
+    if (role === "assistant") {
+      const toolCalls = messageField(message, "tool_calls");
+      if (Array.isArray(toolCalls)) {
+        toolCalls.forEach((call: Record<string, unknown>, idx) => {
+          const fn = (call.function as Record<string, unknown> | undefined) ?? {};
+          const name = fn.name ?? call.name;
+          if (typeof name !== "string" || !name) return;
+          input.push({
+            type: "function_call",
+            call_id: call.id ?? call.call_id ?? `call_${idx + 1}`,
+            name,
+            arguments: stringifyArgs(fn.arguments ?? call.arguments),
+          });
+        });
+      }
+    }
+  }
+  return input;
+}
+
+function convertTool(tool: unknown): Record<string, unknown> | null {
+  if (!tool || typeof tool !== "object") return null;
+  const t = tool as Record<string, unknown>;
+  const fn = t.function as Record<string, unknown> | undefined;
+  if (t.type !== "function" || !fn) return t;
+  const out: Record<string, unknown> = { type: "function", name: fn.name };
+  if (typeof fn.description === "string") out.description = fn.description;
+  out.parameters = fn.parameters && typeof fn.parameters === "object" ? fn.parameters : { type: "object", properties: {} };
+  if (typeof fn.strict === "boolean") out.strict = fn.strict;
+  return out;
+}
+
+function convertToolChoice(choice: unknown): unknown {
+  if (choice && typeof choice === "object") {
+    const fn = (choice as Record<string, unknown>).function as Record<string, unknown> | undefined;
+    if (typeof fn?.name === "string") return { type: "function", name: fn.name };
+  }
+  return typeof choice === "string" ? choice : "auto";
+}
+
+export function buildCodexPayload(opts: {
+  model: string;
+  effort: string | null;
+  instructions: string;
+  messages: ChatMessage[];
+  tools: unknown[];
+  toolChoice?: unknown;
+  parallelToolCalls?: unknown;
+  sessionId: string;
+}): Record<string, unknown> {
+  return {
+    model: opts.model,
+    instructions: opts.instructions,
+    input: messagesToCodexInput(opts.messages),
+    tools: opts.tools.map(convertTool).filter(Boolean),
+    tool_choice: opts.tools.length ? convertToolChoice(opts.toolChoice) : "auto",
+    parallel_tool_calls: typeof opts.parallelToolCalls === "boolean" ? opts.parallelToolCalls : false,
+    reasoning: opts.effort ? { effort: opts.effort, summary: "auto" } : { summary: "auto" },
+    store: false,
+    stream: true,
+    include: ["reasoning.encrypted_content"],
+    prompt_cache_key: opts.sessionId,
+  };
+}
+
+// ─── Streaming ───────────────────────────────────────────────────────────────
+
+export class CodexHttpError extends Error {
+  constructor(readonly status: number, readonly body: string) {
+    super(`codex responses failed: ${status}${body ? `: ${body.slice(0, 1000)}` : ""}`);
+  }
+}
+
+export function codexHeaders(creds: CodexCredentials, sessionId: string, version: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "text/event-stream",
+    Authorization: `Bearer ${creds.token}`,
+    "OpenAI-Beta": "responses=experimental",
+    originator: "codex_cli_rs",
+    version,
+    session_id: sessionId,
+    "User-Agent": `codex_cli_rs/${version} (${type()} ${release()}; ${arch()}) cli2api`,
+  };
+  if (creds.accountId) headers["chatgpt-account-id"] = creds.accountId;
+  return headers;
+}
+
+export async function* streamCodexResponses(opts: {
+  creds: CodexCredentials;
+  headers: Record<string, string>;
+  payload: Record<string, unknown>;
+  timeoutMs: number;
+  signal: AbortSignal;
+}): AsyncGenerator<Record<string, unknown>> {
+  const resp = await fetch(`${opts.creds.baseUrl}/responses`, {
+    method: "POST",
+    headers: opts.headers,
+    body: JSON.stringify(opts.payload),
+    signal: AbortSignal.any([opts.signal, AbortSignal.timeout(opts.timeoutMs)]),
+    dispatcher: httpDispatcher(),
+  });
+  if (resp.status !== 200 || !resp.body) {
+    throw new CodexHttpError(resp.status, (await resp.text().catch(() => "")).trim());
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for await (const chunk of resp.body as unknown as AsyncIterable<Uint8Array>) {
+    buffer += decoder.decode(chunk, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const data = trimmed.slice(5).trim();
+      if (!data || data === "[DONE]") continue;
+      try {
+        const obj = JSON.parse(data) as unknown;
+        if (obj && typeof obj === "object") yield obj as Record<string, unknown>;
+      } catch {
+        /* ignore malformed SSE data */
+      }
+    }
+  }
+}
+
+export function toolCallFromItem(item: Record<string, unknown>, index: number): ToolCall | null {
+  if (item.type !== "function_call" || typeof item.name !== "string") return null;
+  const id = typeof item.call_id === "string" && item.call_id ? item.call_id : `call_${index + 1}`;
+  return { id, type: "function", function: { name: item.name, arguments: stringifyArgs(item.arguments) } };
+}
+
+export function usageFromResponse(resp: Record<string, unknown>): Usage | null {
+  const u = resp.usage as Record<string, unknown> | undefined;
+  if (!u || typeof u !== "object") return null;
+  const input = Math.floor(Number(u.input_tokens) || 0);
+  const output = Math.floor(Number(u.output_tokens) || 0);
+  const usage: Usage = { prompt_tokens: input, completion_tokens: output, total_tokens: input + output };
+  if (u.input_tokens_details && typeof u.input_tokens_details === "object") usage.prompt_tokens_details = u.input_tokens_details;
+  if (u.output_tokens_details && typeof u.output_tokens_details === "object") usage.completion_tokens_details = u.output_tokens_details;
+  return usage;
+}

@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+*.log
+.DS_Store
+*.tsbuildinfo
+
+# Running deployment records and logs written by `cli2api`
+deployments/

@@ -1,0 +1,46 @@
+{
+  "name": "cli2api",
+  "version": "2.0.0",
+  "description": "把 Codex / Cursor Agent / Claude Code CLI（本机或经 SSH 的远程主机）暴露为 OpenAI / Anthropic 兼容 API",
+  "type": "module",
+  "bin": {
+    "cli2api": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "dev": "tsx src/cli.ts",
+    "build": "tsc && node -e \"require('fs').chmodSync('dist/cli.js', 0o755)\"",
+    "start": "node dist/cli.js",
+    "link": "npm run build && npm link",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.13.0",
+    "commander": "^13.1.0",
+    "hono": "^4.7.0",
+    "undici": "^7.30.2",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  },
+  "keywords": [
+    "codex",
+    "cursor",
+    "claude",
+    "cli",
+    "openai",
+    "anthropic",
+    "api",
+    "gateway"
+  ],
+  "license": "MIT"
+}

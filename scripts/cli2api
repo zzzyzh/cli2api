@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Run cli2api straight from this checkout (no build or global install needed).
+# Usage: scripts/cli2api codex gpt-6.1-sol xhigh -d
+set -euo pipefail
+
+source=${BASH_SOURCE[0]}
+while [[ -L $source ]]; do
+  dir=$(cd -P -- "$(dirname -- "$source")" && pwd)
+  source=$(readlink -- "$source")
+  [[ $source == /* ]] || source=$dir/$source
+done
+root=$(cd -P -- "$(dirname -- "$source")/.." && pwd)
+
+if [[ ! -x $root/node_modules/.bin/tsx ]]; then
+  (cd "$root" && npm install --silent)
+fi
+exec "$root/node_modules/.bin/tsx" "$root/src/cli.ts" "$@"
