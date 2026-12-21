@@ -5,7 +5,6 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { codexHome, type CodexAccount, type GatewayConfig } from "../config.js";
 import { buildCommand } from "../lib/command.js";
 import { log } from "../lib/log.js";
@@ -14,9 +13,11 @@ import {
   buildCodexPayload,
   codexHeaders,
   codexTokenState,
+  deriveStableSessionId,
   getCodexCredentials,
   readCodexConfigDefaults,
   readCodexModels,
+  stableAccountIndex,
   streamCodexResponses,
   toolCallFromItem,
   usageFromResponse,
@@ -168,12 +169,27 @@ class CodexApiProvider implements Provider {
     }
   }
 
+  private resolveSessionId(req: ProviderRequest): string {
+    if (req.sessionId) return req.sessionId;
+    const model = req.model ?? this.model ?? "";
+    return deriveStableSessionId({
+      model,
+      effort: req.effort,
+      instructions: this.instructions(model),
+      messages: req.messages,
+      tools: req.tools,
+    });
+  }
+
   run(req: ProviderRequest): AsyncIterable<GatewayEvent> {
-    if (!this.config.accounts.length) return this.runAccount(this.accounts[0], req);
+    const sessionId = this.resolveSessionId(req);
+    if (!this.config.accounts.length) return this.runAccount(this.accounts[0], req, sessionId);
+    const start =
+      this.accounts.length > 1 ? stableAccountIndex(sessionId, this.accounts.length) : this.next++ % this.accounts.length;
     return withAccountRotation(
       this.accounts,
-      this.next++ % this.accounts.length,
-      (account) => this.runAccount(account, req),
+      start,
+      (account) => this.runAccount(account, req, sessionId),
       (err) => err instanceof CodexHttpError && ([401, 403, 429].includes(err.status) || err.status >= 500)
     );
   }
@@ -183,9 +199,8 @@ class CodexApiProvider implements Provider {
     return this.models.find((m) => m.slug === model)?.instructions ?? DEFAULT_INSTRUCTIONS;
   }
 
-  private async *runAccount(account: CodexAccount, req: ProviderRequest): AsyncGenerator<GatewayEvent> {
+  private async *runAccount(account: CodexAccount, req: ProviderRequest, sessionId: string): AsyncGenerator<GatewayEvent> {
     const model = req.model ?? this.model!;
-    const sessionId = req.sessionId ?? randomUUID();
     let refreshed = false;
     while (true) {
       const creds = await getCodexCredentials(account.home, { refreshable: account.refreshable, force: refreshed });

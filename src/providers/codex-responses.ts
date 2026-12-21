@@ -3,6 +3,7 @@
  * Codex CLI login stored in ~/.codex/auth.json.
  */
 
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { arch, release, type } from "node:os";
 import { join } from "node:path";
@@ -275,6 +276,85 @@ function convertToolChoice(choice: unknown): unknown {
     if (typeof fn?.name === "string") return { type: "function", name: fn.name };
   }
   return typeof choice === "string" ? choice : "auto";
+}
+
+function stablePartFingerprint(part: Record<string, unknown>): unknown {
+  if ((part.type === "text" || part.type === "input_text" || part.type === "output_text") && typeof part.text === "string") {
+    return { t: "text", v: part.text };
+  }
+  if (part.type === "image_url" || part.type === "input_image") {
+    const url = imageUrl(part);
+    if (url) {
+      return { t: "img", sha256: createHash("sha256").update(url).digest("hex") };
+    }
+  }
+  return part;
+}
+
+/**
+ * Derive a deterministic RFC 4122 UUIDv5 prompt-cache session key from the
+ * conversation-invariant prefix (model, effort, instructions, system/developer
+ * messages, first user message, and tool names) whenever the caller does not
+ * provide an explicit `session_id` / `prompt_cache_key`.
+ *
+ * This preserves OpenAI Codex server-side KV prompt-cache hits across multi-turn
+ * `/v1/chat/completions` trajectories instead of generating a fresh random UUID
+ * on every turn.
+ */
+export function deriveStableSessionId(opts: {
+  model: string;
+  effort?: string | null;
+  instructions?: string;
+  messages: ChatMessage[];
+  tools?: unknown[];
+}): string {
+  const sysParts: unknown[] = [];
+  let firstUser: unknown = null;
+  for (const msg of opts.messages) {
+    if (msg.role === "system" || msg.role === "developer") {
+      sysParts.push(contentParts(msg.content).map(stablePartFingerprint));
+    } else if (msg.role === "user" && firstUser === null) {
+      firstUser = contentParts(msg.content).map(stablePartFingerprint);
+    }
+  }
+  if (!sysParts.length && firstUser === null) return randomUUID();
+
+  const toolNames = (opts.tools ?? []).map((tool) => {
+    if (!tool || typeof tool !== "object") return "";
+    const t = tool as Record<string, unknown>;
+    const fn = t.function as Record<string, unknown> | undefined;
+    return String(fn?.name ?? t.name ?? "");
+  });
+
+  const digest = createHash("sha256")
+    .update(
+      JSON.stringify({
+        v: 1,
+        model: opts.model,
+        effort: opts.effort ?? "",
+        instructions: opts.instructions ?? "",
+        system: sysParts,
+        first_user: firstUser,
+        tools: toolNames,
+      })
+    )
+    .digest();
+
+  const bytes = Buffer.from(digest.subarray(0, 16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x50; // RFC 4122 version 5
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant 1
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * Deterministic starting account index for sticky per-session account affinity
+ * in multi-account Codex pools (still fails over via `withAccountRotation` on
+ * 401/403/429/5xx).
+ */
+export function stableAccountIndex(sessionId: string, accountCount: number): number {
+  if (accountCount <= 1) return 0;
+  return createHash("sha256").update(sessionId).digest().readUInt32BE(0) % accountCount;
 }
 
 export function buildCodexPayload(opts: {
