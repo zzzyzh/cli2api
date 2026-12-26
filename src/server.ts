@@ -74,6 +74,10 @@ class Semaphore {
   private readonly waiters: (() => void)[] = [];
   constructor(private readonly max: number) {}
 
+  snapshot(): { active: number; queued: number; limit: number } {
+    return { active: this.active, queued: this.waiters.length, limit: this.max };
+  }
+
   async acquire(): Promise<void> {
     if (this.active < this.max) {
       this.active++;
@@ -375,7 +379,11 @@ export function createApp(config: GatewayConfig, provider: Provider, hooks: Gate
 
   // ─── Routes ─────────────────────────────────────────────────────────────────
 
-  app.get("/healthz", (c) => c.json({ ok: true, name: config.name, provider: provider.transport, model: modelId }));
+  app.get("/healthz", (c) => {
+    const usage = semaphore.snapshot();
+    return c.json({ ok: true, name: config.name, provider: provider.transport, model: modelId,
+      active_requests: usage.active, queued_requests: usage.queued, max_concurrency: usage.limit });
+  });
 
   const listModels = (c: Context) => {
     if (!authorized(c)) return openaiError("Invalid or missing API key", 401);
