@@ -7,3 +7,6 @@ dist/
 
 # Running deployment records and logs written by `cli2api`
 deployments/
+
+# Local account aliases, authentication state and CLI profiles
+/accounts/

@@ -4,6 +4,7 @@
  */
 
 import type { GatewayConfig } from "../config.js";
+import { accountEnv, AccountPool } from "../lib/accounts.js";
 import { buildCommand } from "../lib/command.js";
 import {
   TextAssembler,
@@ -22,8 +23,10 @@ export class ClaudeProvider implements Provider {
   readonly transport: string;
   model: string | null;
   effort: string | null;
+  private readonly pool: AccountPool;
 
   constructor(private readonly config: GatewayConfig) {
+    this.pool = new AccountPool(config.accounts);
     this.model = config.model;
     this.effort = config.effort;
     this.transport = config.remote ? `claude @ ${config.remote.host}` : "claude";
@@ -32,6 +35,8 @@ export class ClaudeProvider implements Provider {
   async prepare(): Promise<void> {}
 
   async *run(req: ProviderRequest): AsyncGenerator<GatewayEvent> {
+    const account = this.pool.pick(req.sessionId);
+    if (account) yield { type: "account", label: account.label };
     const args = [
       "-p", "--verbose", "--output-format", "stream-json", "--include-partial-messages",
       "--tools", "", "--no-session-persistence", "--disable-slash-commands",
@@ -46,6 +51,7 @@ export class ClaudeProvider implements Provider {
     for await (const evt of iterStreamJsonEvents({
       cmd: spec.argv,
       cwd: spec.cwd,
+      env: accountEnv(this.id, account),
       stdinData: req.prompt,
       timeoutMs: this.config.timeoutSeconds * 1000,
       totalTimeoutMs: this.config.timeoutSeconds * 1000,

@@ -4,6 +4,7 @@
 
 import { spawnSync } from "node:child_process";
 import type { GatewayConfig } from "../config.js";
+import { accountEnv, AccountPool } from "../lib/accounts.js";
 import { buildCommand } from "../lib/command.js";
 import { log } from "../lib/log.js";
 import {
@@ -28,7 +29,8 @@ export function cursorModelName(model: string | null, effort: string | null): st
 
 function listCursorModels(config: GatewayConfig): string[] | null {
   const spec = buildCommand(config, [config.bin, "--list-models"]);
-  const out = spawnSync(spec.argv[0], spec.argv.slice(1), { cwd: spec.cwd, encoding: "utf-8", timeout: 45_000 });
+  const env = { ...process.env, ...accountEnv("cursor", config.accounts[0]) };
+  const out = spawnSync(spec.argv[0], spec.argv.slice(1), { cwd: spec.cwd, env, encoding: "utf-8", timeout: 45_000 });
   if (out.status !== 0) return null;
   const models = (out.stdout ?? "")
     .split("\n")
@@ -44,8 +46,10 @@ export class CursorProvider implements Provider {
   readonly transport: string;
   model: string | null;
   effort: string | null;
+  private readonly pool: AccountPool;
 
   constructor(private readonly config: GatewayConfig) {
+    this.pool = new AccountPool(config.accounts);
     this.model = config.model ?? "auto";
     this.effort = config.effort;
     this.transport = config.remote ? `cursor-agent @ ${config.remote.host}` : "cursor-agent";
@@ -70,6 +74,8 @@ export class CursorProvider implements Provider {
   }
 
   async *run(req: ProviderRequest): AsyncGenerator<GatewayEvent> {
+    const account = this.pool.pick(req.sessionId);
+    if (account) yield { type: "account", label: account.label };
     const args = ["-p", "--output-format", "stream-json", "--stream-partial-output", "--force", "--trust", "--approve-mcps"];
     args.push("--model", cursorModelName(req.model, req.effort));
     args.push(...this.config.extraArgs);
@@ -82,6 +88,7 @@ export class CursorProvider implements Provider {
     for await (const evt of iterStreamJsonEvents({
       cmd: spec.argv,
       cwd: spec.cwd,
+      env: accountEnv(this.id, account),
       stdinData: viaStdin ? req.prompt : null,
       timeoutMs: this.config.timeoutSeconds * 1000,
       totalTimeoutMs: this.config.timeoutSeconds * 1000,

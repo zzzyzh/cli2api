@@ -5,6 +5,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
+import type { Writable } from "node:stream";
 import { normalizeMessageContent } from "../lib/openai-compat.js";
 import type { Usage } from "./types.js";
 
@@ -57,15 +58,15 @@ export class TextAssembler {
 export interface IterStreamJsonEventsOptions {
   cmd: string[];
   cwd?: string;
-  env?: Record<string, string>;
+  env?: NodeJS.ProcessEnv;
   /** Idle timeout: maximum wait for the next stdout line. */
   timeoutMs?: number;
   /** Wall-clock timeout for the whole subprocess. */
   totalTimeoutMs?: number;
   /** Stop after the first `result` event (for CLIs that don't exit on their own). */
   killOnResult?: boolean;
-  /** Written to stdin, which is then closed. */
-  stdinData?: string | null;
+  /** One-shot input closes stdin. Interactive NDJSON sessions keep the pipe for subsequent turns. */
+  stdinData?: string | ((input: Writable) => void) | null;
   /** Kills the subprocess when aborted (e.g. client disconnect). */
   signal?: AbortSignal;
 }
@@ -105,7 +106,8 @@ export async function* iterStreamJsonEvents(
 
   if (stdinData != null && proc.stdin) {
     proc.stdin.on("error", () => {});
-    proc.stdin.end(stdinData);
+    if (typeof stdinData === "function") stdinData(proc.stdin);
+    else proc.stdin.end(stdinData);
   }
 
   const stderrChunks: Buffer[] = [];

@@ -8,7 +8,7 @@ import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { REPO_ROOT, expandHome } from "./config.js";
 import { renderDashboard } from "./dashboard.js";
-import { listCtcAccounts } from "./lib/accounts.js";
+import { listAccounts } from "./lib/accounts.js";
 import { log } from "./lib/log.js";
 import type { RequestRecord } from "./server.js";
 
@@ -143,7 +143,7 @@ export function removeRecord(name: string): void {
 export function writeDashboard(): string {
   const path = dashboardPath();
   try {
-    atomicWrite(path, renderDashboard(listRecords(), listCtcAccounts()));
+    atomicWrite(path, renderDashboard(listRecords(), listAccounts()));
   } catch (err) {
     log.warn(`could not write dashboard: ${String(err)}`);
   }
@@ -194,7 +194,7 @@ export class DeploymentTracker {
     const usage = this.record.usage;
     addTotals(usage, r.ok, prompt, completion, cached, estimated);
     if (r.account) {
-      usage.by_account[r.account] ??= emptyTotals();
+      if (!Object.hasOwn(usage.by_account, r.account)) usage.by_account[r.account] = emptyTotals();
       addTotals(usage.by_account[r.account], r.ok, prompt, completion, cached, estimated);
     }
     const at = new Date().toISOString();

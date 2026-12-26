@@ -6,7 +6,8 @@
 import { randomUUID } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
-import type { GatewayConfig } from "./config.js";
+import { z } from "zod";
+import { AGY_EFFORTS, type GatewayConfig } from "./config.js";
 import {
   AnthropicMessagesRequestSchema,
   anthropicErrorResponse,
@@ -391,6 +392,66 @@ export function createApp(config: GatewayConfig, provider: Provider, hooks: Gate
   };
   app.get("/v1/models", listModels);
   app.get("/models", listModels);
+
+  // Agent deployments run a task inside the CLI's own tool loop. They don't
+  // advertise model endpoints or accept tool definitions from a client.
+  if (provider.id === "agy") {
+    const taskSchema = z.object({
+      task: z.string().refine((s) => !!s.trim(), "task is required"),
+      model: z.string().optional(),
+      reasoning_effort: z.string().optional(),
+      session_id: z.string().trim().min(1).max(128).optional(),
+      prompt_cache_key: z.string().trim().min(1).max(128).optional(),
+      stream: z.boolean().default(false),
+    }).strict();
+    const endpoint = "/v1/tasks";
+    const taskRoute = async (c: Context) => {
+      if (!authorized(c)) return openaiError("Invalid or missing API key", 401);
+      if (c.req.header("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+        return openaiError("Expected application/json", 415);
+      }
+      const parsed = taskSchema.safeParse(await c.req.json().catch(() => null));
+      if (!parsed.success) return openaiError(parsed.error.message, 422);
+      const { task, session_id, prompt_cache_key, ...request } = parsed.data;
+      const keys = [c.req.header("session_id"), c.req.header("x-session-id"), session_id, prompt_cache_key]
+        .filter((key): key is string => key !== undefined);
+      // This identifies live, mutable agent state. Never truncate it or merge different keys.
+      if (new Set(keys).size > 1 || keys.some((key) => !key.trim() || key.length > 128)) {
+        return openaiError("Supply a single session id of 1 to 128 characters", 422);
+      }
+      const abort = requestAbort(c);
+      const preq = toProviderRequest(c, { ...request, messages: [] }, abort.signal);
+      preq.prompt = task;
+      preq.sessionId = keys[0] ?? randomUUID();
+      if (preq.effort && !AGY_EFFORTS.includes(preq.effort)) return openaiError("Invalid agy effort", 422);
+      const oversized = tooLarge(preq);
+      if (oversized) return openaiError(oversized, 413);
+      const meta = { session_id: preq.sessionId, model: preq.model ?? modelId, effort: preq.effort };
+      if (!request.stream) {
+        try {
+          const state = await collect(endpoint, preq);
+          return c.json({ ...meta, status: "completed", response: state.text, usage: state.usage });
+        } catch (err) {
+          return openaiError(errorMessage(err), errorStatus(err));
+        }
+      }
+      const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+      return sse({
+        endpoint, preq, abort, ping: ": ping\n\n",
+        start: () => frame("start", meta),
+        render: (evt) => {
+          if (evt.type === "text") return frame("delta", { text: evt.delta });
+          if (evt.type === "progress") return frame("progress", { tool: evt.tool, state: evt.state });
+          return "";
+        },
+        end: (state) => frame("result", { ...meta, status: "completed", usage: state.usage }),
+        error: (message) => frame("error", { message }),
+      });
+    };
+    app.post(endpoint, taskRoute);
+    app.post("/tasks", taskRoute);
+    return app;
+  }
 
   const chatRoute = async (c: Context) => {
     if (!authorized(c)) return openaiError("Invalid or missing API key", 401);

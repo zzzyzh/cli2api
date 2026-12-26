@@ -5,7 +5,8 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { codexHome, type CodexAccount, type GatewayConfig } from "../config.js";
+import { codexHome, type Account, type GatewayConfig } from "../config.js";
+import { accountEnv } from "../lib/accounts.js";
 import { buildCommand } from "../lib/command.js";
 import { log } from "../lib/log.js";
 import {
@@ -35,13 +36,13 @@ function codexCliVersion(bin: string): string | null {
 }
 
 /**
- * Round-robin across accounts. A request falls through to the next account when the
+ * Start with the session’s preferred account. A request falls through to the next account when the
  * current one fails with a quota / auth error before producing any output.
  */
 async function* withAccountRotation(
-  accounts: CodexAccount[],
+  accounts: Account[],
   start: number,
-  attempt: (account: CodexAccount) => AsyncIterable<GatewayEvent>,
+  attempt: (account: Account) => AsyncIterable<GatewayEvent>,
   retryable: (err: unknown) => boolean
 ): AsyncGenerator<GatewayEvent> {
   for (let i = 0; i < accounts.length; i++) {
@@ -131,29 +132,30 @@ class CodexApiProvider implements Provider {
   readonly transport: string;
   model: string | null;
   effort: string | null;
-  private readonly accounts: CodexAccount[];
+  private readonly accounts: Account[];
   private models: CodexModelInfo[] = [];
   private version = FALLBACK_CLIENT_VERSION;
   private useCodexInstructions = process.env.CLI2API_CODEX_INSTRUCTIONS === "codex";
-  private next = 0;
 
   constructor(private readonly config: GatewayConfig) {
     this.model = config.model;
     this.effort = config.effort;
-    this.accounts = config.accounts.length ? config.accounts : [{ label: "default", home: codexHome(), refreshable: true }];
+    this.accounts = config.accounts.length ? config.accounts : [{ label: "default", home: codexHome() }];
     this.transport = config.accounts.length ? `codex api [${config.accounts.map((a) => a.label).join(", ")}]` : "codex api";
   }
 
   async prepare(): Promise<void> {
-    const home = codexHome();
-    const cache = readCodexModels(home);
+    const home = this.accounts[0].home;
+    const local = readCodexModels(home);
+    const cache = local.models.length || !this.config.accounts.length ? local : readCodexModels(codexHome());
     this.models = cache.models;
     this.version = cache.clientVersion ?? codexCliVersion(this.config.bin) ?? FALLBACK_CLIENT_VERSION;
 
     const defaults = readCodexConfigDefaults(home);
-    this.model ??= defaults.model ?? this.models[0]?.slug ?? null;
+    const fallback = this.config.accounts.length ? readCodexConfigDefaults(codexHome()) : defaults;
+    this.model ??= defaults.model ?? fallback.model ?? this.models[0]?.slug ?? null;
     if (!this.model) throw new Error("No Codex model given and none set in ~/.codex/config.toml; run `cli2api codex <model>`");
-    this.effort ??= defaults.effort;
+    this.effort ??= defaults.effort ?? fallback.effort;
 
     const info = this.models.find((m) => m.slug === this.model);
     if (this.models.length && !info) {
@@ -184,8 +186,7 @@ class CodexApiProvider implements Provider {
   run(req: ProviderRequest): AsyncIterable<GatewayEvent> {
     const sessionId = this.resolveSessionId(req);
     if (!this.config.accounts.length) return this.runAccount(this.accounts[0], req, sessionId);
-    const start =
-      this.accounts.length > 1 ? stableAccountIndex(sessionId, this.accounts.length) : this.next++ % this.accounts.length;
+    const start = stableAccountIndex(sessionId, this.accounts.length);
     return withAccountRotation(
       this.accounts,
       start,
@@ -199,11 +200,11 @@ class CodexApiProvider implements Provider {
     return this.models.find((m) => m.slug === model)?.instructions ?? DEFAULT_INSTRUCTIONS;
   }
 
-  private async *runAccount(account: CodexAccount, req: ProviderRequest, sessionId: string): AsyncGenerator<GatewayEvent> {
+  private async *runAccount(account: Account, req: ProviderRequest, sessionId: string): AsyncGenerator<GatewayEvent> {
     const model = req.model ?? this.model!;
-    let refreshed = false;
+    let rejectedToken: string | undefined;
     while (true) {
-      const creds = await getCodexCredentials(account.home, { refreshable: account.refreshable, force: refreshed });
+      const creds = await getCodexCredentials(account.home, rejectedToken);
       const payload = buildCodexPayload({
         model,
         effort: req.effort,
@@ -218,6 +219,7 @@ class CodexApiProvider implements Provider {
         // HTTP errors are raised before the first event, so retrying here never duplicates output.
         yield* mapResponsesEvents(streamCodexResponses({
           creds,
+          quotaHome: this.config.accounts.length ? account.home : undefined,
           headers: codexHeaders(creds, sessionId, this.version),
           payload,
           timeoutMs: this.config.timeoutSeconds * 1000,
@@ -226,8 +228,8 @@ class CodexApiProvider implements Provider {
         return;
       } catch (err) {
         if (!(err instanceof CodexHttpError)) throw err;
-        if (err.status === 401 && account.refreshable && !refreshed) {
-          refreshed = true;
+        if (err.status === 401 && !rejectedToken) {
+          rejectedToken = creds.token;
           continue;
         }
         if (err.status === 400 && !this.useCodexInstructions && /instruction/i.test(err.body)) {
@@ -259,8 +261,8 @@ class CodexExecProvider implements Provider {
 
   async prepare(): Promise<void> {
     if (this.config.remote || this.model) return;
-    const defaults = readCodexConfigDefaults(codexHome());
-    this.model = defaults.model;
+    const defaults = readCodexConfigDefaults(this.config.accounts[0]?.home ?? codexHome());
+    this.model = defaults.model ?? readCodexConfigDefaults(codexHome()).model;
     this.effort ??= defaults.effort;
   }
 
@@ -269,19 +271,20 @@ class CodexExecProvider implements Provider {
     if (!accounts.length) return this.runOnce(req, null);
     return withAccountRotation(
       accounts,
-      this.next++ % accounts.length,
+      req.sessionId ? stableAccountIndex(req.sessionId, accounts.length) : this.next++ % accounts.length,
       (account) => this.runOnce(req, account),
       (err) => /usage limit|rate limit|\b(429|401|403)\b|unauthori[sz]ed|log ?in/i.test(String(err))
     );
   }
 
-  private async *runOnce(req: ProviderRequest, account: CodexAccount | null): AsyncGenerator<GatewayEvent> {
+  private async *runOnce(req: ProviderRequest, account: Account | null): AsyncGenerator<GatewayEvent> {
     const args = [
       "exec", "--json", "--color", "never", "--ephemeral", "--skip-git-repo-check",
       "--sandbox", "read-only", "-c", 'approval_policy="never"',
     ];
     if (req.model) args.push("--model", req.model);
     if (req.effort) args.push("-c", `model_reasoning_effort="${req.effort}"`);
+    if (account) args.push("-c", 'cli_auth_credentials_store="file"');
     args.push(...this.config.extraArgs, "-");
     const spec = buildCommand(this.config, [this.config.bin, ...args]);
 
@@ -290,7 +293,7 @@ class CodexExecProvider implements Provider {
     for await (const evt of iterStreamJsonEvents({
       cmd: spec.argv,
       cwd: spec.cwd,
-      env: account ? { CODEX_HOME: account.home } : undefined,
+      env: accountEnv(this.id, account ?? undefined),
       stdinData: req.prompt,
       timeoutMs: this.config.timeoutSeconds * 1000,
       totalTimeoutMs: this.config.timeoutSeconds * 1000,

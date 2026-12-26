@@ -20,7 +20,9 @@ export type GatewayEvent =
   | { type: "reasoning"; delta: string }
   | { type: "tool_calls"; calls: ToolCall[] }
   | { type: "usage"; usage: Usage }
-  /** Which account served the request (multi-account Codex deployments). */
+  /** Progress of tools run by an agent. Never a request for the client to execute a tool. */
+  | { type: "progress"; tool: string; state: string }
+  /** Which local alias served the request. */
   | { type: "account"; label: string };
 
 export interface ProviderRequest {

@@ -7,11 +7,12 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export type ProviderId = "codex" | "cursor" | "claude";
+export type ProviderId = "codex" | "cursor" | "claude" | "agy";
 export type CodexTransport = "api" | "exec";
 
-export const PROVIDERS: readonly ProviderId[] = ["codex", "cursor", "claude"];
+export const PROVIDERS: readonly ProviderId[] = ["codex", "cursor", "claude", "agy"];
 export const EFFORTS: readonly string[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+export const AGY_EFFORTS: readonly string[] = ["none", "low", "medium", "high", "xhigh", "max"];
 
 /** Repository root (works for both `src/` via tsx and `dist/` after build). */
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -24,12 +25,10 @@ export interface RemoteSpec {
   env: Record<string, string>;
 }
 
-/** A Codex credential directory (same layout as CODEX_HOME, holds auth.json). */
-export interface CodexAccount {
+/** Local to the project. The alias can change without moving the CLI profile. */
+export interface Account {
   label: string;
   home: string;
-  /** False when another tool (ctc) owns the tokens, so cli2api must not refresh them. */
-  refreshable: boolean;
 }
 
 export interface GatewayConfig {
@@ -49,8 +48,8 @@ export interface GatewayConfig {
   workspace: string;
   remote: RemoteSpec | null;
   codexTransport: CodexTransport;
-  /** Codex accounts to serve from (rotated per request); empty = CODEX_HOME. */
-  accounts: CodexAccount[];
+  /** Named accounts for this provider. Empty uses the CLI's normal login. */
+  accounts: Account[];
   timeoutSeconds: number;
   maxConcurrency: number;
   keepaliveSeconds: number;

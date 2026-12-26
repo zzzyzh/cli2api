@@ -4,7 +4,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { arch, release, type } from "node:os";
 import { join } from "node:path";
 import { fetch } from "undici";
@@ -64,18 +64,39 @@ function tokenExpired(token: string, skewSeconds = 120): boolean {
   return typeof exp === "number" && exp - skewSeconds < Date.now() / 1000;
 }
 
-/** Stable id of the ChatGPT user + workspace behind a credential directory. */
-export function codexIdentity(home: string): string | null {
-  const token = loadCodexAuth(home).accessToken;
-  const auth = token ? (jwtClaims(token)?.["https://api.openai.com/auth"] as Record<string, unknown> | undefined) : undefined;
-  const id = auth?.chatgpt_account_user_id ?? (auth?.chatgpt_user_id && `${String(auth.chatgpt_user_id)}:${String(auth.chatgpt_account_id)}`);
-  return typeof id === "string" && id ? id : null;
-}
-
 export function codexTokenState(home: string): "ok" | "expired" | "missing" {
   const auth = loadCodexAuth(home);
   if (auth.accessToken) return tokenExpired(auth.accessToken, 60) ? "expired" : "ok";
   return auth.apiKey ? "ok" : "missing";
+}
+
+// Only persist numerical usage metadata from actual API calls to named profiles.
+function saveCodexQuota(home: string, headers: { get(key: string): string | null }): void {
+  const windows = ["primary", "secondary"].flatMap(name => {
+    const get = (field: string) => Number(headers.get(`x-codex-${name}-${field}`) ?? NaN);
+    const used = get("used-percent");
+    if (!Number.isFinite(used)) return [];
+    return [{ used, minutes: get("window-minutes"), reset: get("reset-at") }];
+  });
+  if (!windows.length) return;
+  try {
+    const tmp = join(home, `quota.${randomUUID()}.tmp`);
+    writeFileSync(tmp, JSON.stringify({ windows, at: Date.now() }), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, join(home, "quota.json"));
+  } catch {
+    // A failed statistics write must not interrupt the response.
+  }
+}
+
+export function readCodexQuota(home: string): string | undefined {
+  const data = readJson(join(home, "quota.json"));
+  if (!Array.isArray(data?.windows) || typeof data.at !== "number") return;
+  const parts = data.windows.filter(w => Number.isFinite(w?.used)).map(w => {
+    const label = w.minutes === 10080 ? "7d" : w.minutes === 300 ? "5h" :
+      Number.isFinite(w.minutes) ? w.minutes + "m" : "window";
+    return label + " " + (w.reset && w.reset * 1000 <= Date.now() ? "stale" : w.used + "%");
+  });
+  if (parts.length) return parts.join(" / ") + " · " + new Date(data.at).toLocaleString();
 }
 
 async function refreshCodexAuth(home: string, auth: CodexAuth): Promise<CodexAuth> {
@@ -92,7 +113,10 @@ async function refreshCodexAuth(home: string, auth: CodexAuth): Promise<CodexAut
     signal: AbortSignal.timeout(30_000),
     dispatcher: httpDispatcher(),
   });
-  if (!resp.ok) throw new Error(`Codex token refresh failed: ${resp.status} ${(await resp.text()).slice(0, 300)}`);
+  if (!resp.ok) {
+    await resp.body?.cancel();
+    throw new CodexHttpError(resp.status === 400 ? 401 : resp.status, "Codex token refresh failed");
+  }
   const data = (await resp.json()) as Record<string, unknown>;
   const access = typeof data.access_token === "string" ? data.access_token : null;
   if (!access) return auth;
@@ -108,7 +132,9 @@ async function refreshCodexAuth(home: string, auth: CodexAuth): Promise<CodexAut
   if (typeof data.id_token === "string") tokens.id_token = data.id_token;
   raw.tokens = tokens;
   raw.last_refresh = new Date().toISOString();
-  writeFileSync(authPath(home), JSON.stringify(raw, null, 2) + "\n", { encoding: "utf-8", mode: 0o600 });
+  const tmp = join(home, `auth.${randomUUID()}.tmp`);
+  writeFileSync(tmp, JSON.stringify(raw, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+  renameSync(tmp, authPath(home));
   return { ...auth, accessToken: access, refreshToken: refresh };
 }
 
@@ -118,15 +144,19 @@ export interface CodexCredentials {
   accountId: string | null;
 }
 
-/**
- * Credentials for one account. `refreshable` is false for directories owned by another tool
- * (the ctc store): refreshing there would rotate a refresh token that tool still holds.
- */
-export async function getCodexCredentials(home: string, opts: { refreshable: boolean; force?: boolean }): Promise<CodexCredentials> {
+// Concurrent requests for one account share a refresh. Other accounts proceed independently.
+const refreshing = new Map<string, Promise<CodexAuth>>();
+
+export async function getCodexCredentials(home: string, rejectedToken?: string): Promise<CodexCredentials> {
   let auth = loadCodexAuth(home);
-  if (auth.accessToken && (opts.force || tokenExpired(auth.accessToken))) {
-    if (!opts.refreshable) throw new CodexHttpError(401, `access token in ${home} expired; log this account in again (e.g. \`ctc login\`)`);
-    auth = await refreshCodexAuth(home, auth);
+  if (auth.accessToken && (auth.accessToken === rejectedToken || tokenExpired(auth.accessToken))) {
+    if (!auth.refreshToken) throw new CodexHttpError(401, "Codex login expired");
+    let pending = refreshing.get(home);
+    if (!pending) {
+      pending = refreshCodexAuth(home, auth).finally(() => refreshing.delete(home));
+      refreshing.set(home, pending);
+    }
+    auth = await pending;
   }
   if (auth.accessToken) return { baseUrl: CHATGPT_CODEX_BASE_URL, token: auth.accessToken, accountId: auth.accountId };
   if (auth.apiKey) return { baseUrl: OPENAI_API_BASE_URL, token: auth.apiKey, accountId: null };
@@ -407,6 +437,7 @@ export function codexHeaders(creds: CodexCredentials, sessionId: string, version
 
 export async function* streamCodexResponses(opts: {
   creds: CodexCredentials;
+  quotaHome?: string;
   headers: Record<string, string>;
   payload: Record<string, unknown>;
   timeoutMs: number;
@@ -419,6 +450,7 @@ export async function* streamCodexResponses(opts: {
     signal: AbortSignal.any([opts.signal, AbortSignal.timeout(opts.timeoutMs)]),
     dispatcher: httpDispatcher(),
   });
+  if (opts.quotaHome) saveCodexQuota(opts.quotaHome, resp.headers);
   if (resp.status !== 200 || !resp.body) {
     throw new CodexHttpError(resp.status, (await resp.text().catch(() => "")).trim());
   }

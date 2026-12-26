@@ -1,7 +1,7 @@
 {
   "name": "cli2api",
   "version": "2.0.0",
-  "description": "把 Codex / Cursor Agent / Claude Code CLI（本机或经 SSH 的远程主机）暴露为 OpenAI / Anthropic 兼容 API",
+  "description": "Codex / Cursor Agent / Claude Code 兼容 API 与 Antigravity CLI 任务服务，支持本机和 SSH",
   "type": "module",
   "bin": {
     "cli2api": "dist/cli.js"
@@ -36,6 +36,7 @@
     "codex",
     "cursor",
     "claude",
+    "agy",
     "cli",
     "openai",
     "anthropic",

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * cli2api — expose Codex / Cursor Agent / Claude Code as OpenAI / Anthropic compatible APIs.
+ * cli2api — model APIs and Antigravity agent tasks.
  *
- *   cli2api <codex|cursor|claude> [model] [effort] [options]
+ *   cli2api <codex|cursor|claude|agy> [model] [effort] [options]
  *   cli2api ls | stop <name> | rm <name> | dashboard | accounts | doctor
  */
 
@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { serve } from "@hono/node-server";
 import { Command, Option } from "commander";
 import {
+  AGY_EFFORTS,
   EFFORTS,
   PROVIDERS,
   REPO_ROOT,
@@ -41,7 +42,9 @@ import {
   type DeploymentRecord,
 } from "./deployments.js";
 import { runDoctor } from "./doctor.js";
-import { listCtcAccounts, resolveAccounts } from "./lib/accounts.js";
+import {
+  ACCOUNTS_DIR, addAccount, findAccount, listAccounts, loginAccount, removeAccount, renameAccount, resolveAccounts,
+} from "./lib/accounts.js";
 import { log } from "./lib/log.js";
 import { createProvider } from "./providers/index.js";
 import { killAllChildren } from "./providers/stream-json-cli.js";
@@ -112,7 +115,7 @@ function addRemoteOptions(cmd: Command): Command {
     .option("--ssh-port <port>", "SSH port")
     .option("--remote-env <KEY=VALUE>", "environment variable for the remote CLI (repeatable)", collect, [])
     .option("--remote-proxy <url>", "set HTTP(S)_PROXY for the remote CLI")
-    .option("--bin <path>", "CLI executable (default: codex / cursor-agent / claude)");
+    .option("--bin <path>", "CLI executable (default: codex / cursor-agent / claude / agy)");
 }
 
 function displayHost(host: string): string {
@@ -125,8 +128,10 @@ function printRecord(record: DeploymentRecord): void {
     `cli2api · ${record.name} (${record.status})`,
     `  backend    ${record.transport}`,
     `  model      ${record.model_id}`,
-    `  base url   ${record.base_url}        (OpenAI: /chat/completions, /responses)`,
-    `             ${record.anthropic_base_url}           (Anthropic: /v1/messages)`,
+    ...(record.provider === "agy"
+      ? [`  tasks      POST ${record.base_url}/tasks`, `  workspace  ${record.workspace}`]
+      : [`  base url   ${record.base_url}        (OpenAI: /chat/completions, /responses)`,
+         `             ${record.anthropic_base_url}           (Anthropic: /v1/messages)`]),
     `  api key    ${record.api_key ?? "not required (any value works)"}`,
     `  record     ${join(deploymentsDir(), `${record.name}.json`)}`,
     `  dashboard  ${dashboardPath()}`,
@@ -179,21 +184,20 @@ async function buildConfig(provider: ProviderId, modelArg: string | undefined, e
   if (effort && !EFFORTS.includes(effort)) log.warn(`unrecognised effort "${effort}" (common: ${EFFORTS.join(", ")})`);
 
   const remote = parseRemote(opts);
-  if (remote && opts.account) fail("--account works with local Codex only");
-  const accounts = opts.account ? resolveAccounts(opts.account) : [];
-  if (opts.transport === "exec" && accounts.some((a) => !a.refreshable)) {
-    // `codex exec` would refresh (rotate) tokens inside the ctc store's copy.
-    fail("ctc account snapshots only work with --transport api");
-  }
+  if (remote && opts.account) fail("--account is local only. For SSH, use the remote CLI login.");
+  const accounts = opts.account !== undefined ? resolveAccounts(provider, opts.account) : [];
 
   const host = opts.host ?? envStr("CLI2API_HOST") ?? "127.0.0.1";
   const port = opts.port ? parsePort(opts.port) : envInt("CLI2API_PORT", 0) || (await findFreePort(host));
-  const suffix = remote ? "-remote" : accounts.length === 1 ? `-${accounts[0].label}` : accounts.length > 1 ? "-pool" : "";
+  const alias = accounts[0]?.label;
+  const suffix = remote ? "-remote" : accounts.length > 1 ? "-pool" :
+    alias && /^[A-Za-z0-9._-]+$/.test(alias) ? `-${alias}` : "";
   const name = opts.name ?? `${provider}${suffix}-${port}`;
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) fail(`invalid deployment name: ${name}`);
 
   const token = opts.token ?? envStr("CLI2API_TOKEN") ?? null;
   if (!token && !["127.0.0.1", "localhost", "::1"].includes(host)) {
+    if (provider === "agy") fail("agy can run tools on the host; use --token when listening outside localhost");
     log.warn(`listening on ${host} without --token: anyone who can reach this port can use the API`);
   }
 
@@ -322,7 +326,7 @@ async function stopRecord(record: DeploymentRecord): Promise<void> {
 
 const program = new Command()
   .name("cli2api")
-  .description("Expose Codex / Cursor Agent / Claude Code CLIs (local or over SSH) as OpenAI / Anthropic compatible APIs.")
+  .description("Serve Codex, Cursor Agent and Claude Code APIs or Antigravity agent tasks locally or over SSH.")
   .version(VERSION)
   .showHelpAfterError();
 
@@ -330,6 +334,7 @@ const PROVIDER_INFO: Record<ProviderId, { aliases: string[]; description: string
   codex: { aliases: [], description: "serve Codex (ChatGPT login; multi-account via --account)" },
   cursor: { aliases: ["cursor-agent"], description: "serve Cursor Agent (model + effort map to e.g. gpt-5.6-sol-xhigh)" },
   claude: { aliases: ["claude-code"], description: "serve Claude Code (locally or on a remote host via --ssh)" },
+  agy: { aliases: ["antigravity"], description: "serve Antigravity CLI agent tasks at POST /v1/tasks (local or --ssh)" },
 };
 
 for (const provider of PROVIDERS) {
@@ -338,11 +343,12 @@ for (const provider of PROVIDERS) {
     .aliases(PROVIDER_INFO[provider].aliases)
     .description(PROVIDER_INFO[provider].description)
     .argument("[model]", "model id (omit or `default` for the CLI default)")
-    .argument("[effort]", `reasoning effort: ${EFFORTS.join(" | ")}`)
+    .argument("[effort]", `reasoning effort: ${(provider === "agy" ? AGY_EFFORTS : EFFORTS).join(" | ")}`)
     .option("--host <host>", "bind address (default 127.0.0.1)")
     .option("-p, --port <port>", "port (default: first free port from 8000)")
     .option("-t, --token <token>", "require this API key (Bearer or x-api-key)")
     .option("-n, --name <name>", "deployment name (default: <provider>[-account|-remote]-<port>)")
+    .option("-a, --account <aliases>", "local account alias, comma-separated aliases or all")
     .option("-d, --detach", "run in the background; logs go to deployments/logs/");
   addRemoteOptions(cmd)
     .option("--workspace <dir>", "working directory for the CLI")
@@ -352,9 +358,7 @@ for (const provider of PROVIDERS) {
     .option("--concurrency <n>", "max concurrent requests (default 8)")
     .option("--env-file <path>", "load environment variables from this file");
   if (provider === "codex") {
-    cmd
-      .addOption(new Option("--transport <mode>", "api: ChatGPT Codex backend; exec: `codex exec` subprocess").choices(["api", "exec"]))
-      .option("-a, --account <accounts>", "ctc account(s): label, a,b,c, all, default, or a dir containing auth.json");
+    cmd.addOption(new Option("--transport <mode>", "api: ChatGPT Codex backend; exec: `codex exec` subprocess").choices(["api", "exec"]));
   }
   cmd.action((model: string | undefined, effort: string | undefined, opts: ServeOptions) => runServe(provider, model, effort, opts));
 }
@@ -425,32 +429,69 @@ program
     if (opts.open) spawn(process.platform === "darwin" ? "open" : "xdg-open", [path], { detached: true, stdio: "ignore" }).unref();
   });
 
-program
-  .command("accounts")
-  .description("list Codex accounts from the ctc store (usable with --account)")
-  .action(() => {
-    const accounts = listCtcAccounts();
-    if (!accounts.length) return console.log("no ctc account store found (set CLI2API_CTC_DIR if it lives elsewhere)");
-    const pct = (v: number | null | undefined) => (v == null ? "-" : `${v.toFixed(0)}%`);
-    const login = { live: "live (~/.codex)", ok: "ok", expired: "expired: re-login in ctc", missing: "missing" };
-    const rows = [["LABEL", "PLAN", "5H USED", "WEEK USED", "LOGIN"]];
-    for (const a of accounts) {
-      rows.push([a.label, a.plan ?? "-", pct(a.usage?.fiveHourPercent), pct(a.usage?.weekPercent), login[a.login]]);
-    }
-    console.log(pad(rows));
-    console.log("\nquota numbers are as last fetched by ctc; use with: cli2api codex <model> <effort> --account <label|a,b|all>");
+function providerId(value: string): ProviderId {
+  return PROVIDERS.find((p) => p === value || PROVIDER_INFO[p].aliases.includes(value)) ?? fail(`unknown provider: ${value}`);
+}
+
+function printAccounts(value?: string): void {
+  const accounts = listAccounts(value ? providerId(value) : undefined);
+  console.log(`accounts · ${ACCOUNTS_DIR}\n`);
+  if (!accounts.length) return console.log("No accounts. Use cli2api accounts add <provider> <alias>");
+  console.log(pad([["PROVIDER", "ALIAS", "STATUS", "LAST REPORTED USAGE"], ...accounts.map((a) => [a.provider, a.label, a.status, a.quota ?? "-"])]));
+  console.log("\nCheck login with cli2api doctor <provider> --account all");
+}
+
+const accountCmd = program.command("accounts").description("manage project-local CLI logins")
+  .action(() => printAccounts());
+accountCmd.command("list [provider]").alias("ls").description("list local aliases")
+  .action((provider?: string) => printAccounts(provider));
+accountCmd.command("add <provider> <alias>").description("sign in with a new isolated profile")
+  .option("--from <path>", "import a dedicated Codex auth.json file or directory")
+  .option("--bin <path>", "CLI executable")
+  .action((provider: string, alias: string, opts: { bin?: string; from?: string }) => {
+    const account = addAccount(providerId(provider), alias, opts);
+    console.log(`Added ${provider} account ${alias} at ${account.home}`);
+  });
+
+function idleAccount(provider: string, alias: string): ProviderId {
+  const id = providerId(provider);
+  const account = findAccount(id, alias);
+  const active = listRecords().filter((d) => d.status === "running" && d.provider === id && d.accounts.includes(account.label));
+  if (active.length) fail(`Stop the deployments using this account first: ${active.map(d => d.name).join(", ")}`);
+  return id;
+}
+
+accountCmd.command("login <provider> <alias>").description("sign in again using an existing account directory")
+  .option("--bin <path>", "CLI executable")
+  .action((provider: string, alias: string, opts: { bin?: string }) => {
+    loginAccount(idleAccount(provider, alias), alias, opts.bin);
+    console.log(`Signed in: ${provider} / ${alias}`);
+  });
+accountCmd.command("rename <provider> <alias> <new-alias>").description("change an alias without moving credentials")
+  .action((provider: string, alias: string, next: string) => {
+    renameAccount(idleAccount(provider, alias), alias, next);
+    console.log(`Renamed ${provider} account ${alias} to ${next}`);
+  });
+accountCmd.command("remove <provider> <alias>").alias("rm").description("delete a local account and its CLI data")
+  .option("--yes", "confirm permanent deletion of this local profile")
+  .action((provider: string, alias: string, opts: { yes?: boolean }) => {
+    if (!opts.yes) fail("This deletes the local CLI profile, including its sessions. Pass --yes to confirm.");
+    removeAccount(idleAccount(provider, alias), alias);
+    console.log(`Removed ${provider} account ${alias}`);
   });
 
 addRemoteOptions(
   program
     .command("doctor")
-    .description("check that the CLIs are installed and logged in")
-    .argument("[provider]", "codex | cursor | claude (default: all)")
+    .description("check CLI versions and account access (use --account for local AGY profiles)")
+    .argument("[provider]", `${PROVIDERS.join(" | ")} (default: all)`)
+    .option("-a, --account <aliases>", "check named local profiles for one provider")
 ).action((provider: string | undefined, opts: ServeOptions) => {
-  const normalized = provider === "cursor-agent" ? "cursor" : provider === "claude-code" ? "claude" : provider;
-  if (normalized && !PROVIDERS.includes(normalized as ProviderId)) fail(`unknown provider: ${provider}`);
-  const providers = normalized ? [normalized as ProviderId] : [...PROVIDERS];
-  process.exit(runDoctor(providers, parseRemote(opts), opts.bin));
+  const id = provider && providerId(provider);
+  const remote = parseRemote(opts);
+  if (opts.account !== undefined && (!id || remote)) fail("use doctor <provider> --account with a local CLI");
+  const accounts = opts.account !== undefined && id ? resolveAccounts(id, opts.account, false) : [];
+  process.exit(runDoctor(id ? [id] : [...PROVIDERS], remote, opts.bin, accounts));
 });
 
 program.parseAsync().catch((err) => fail(err instanceof Error ? err.message : String(err)));

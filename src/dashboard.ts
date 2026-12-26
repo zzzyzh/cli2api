@@ -1,10 +1,10 @@
 /**
  * Renders `deployments/index.html`: a static, self-refreshing page listing every deployed
- * API with its usage, plus Codex account quotas from the ctc store.
+ * API with its usage, plus the registered account aliases.
  */
 
 import type { DeploymentRecord } from "./deployments.js";
-import type { CtcAccount } from "./lib/accounts.js";
+import type { AccountInfo } from "./lib/accounts.js";
 
 const STYLE = `
 :root { color-scheme: light dark; --bg:#f6f7f9; --card:#fff; --fg:#1d2330; --muted:#6b7280; --line:#e5e7eb; --accent:#2563eb; --ok:#16a34a; --bad:#dc2626; --warn:#d97706; }
@@ -33,8 +33,7 @@ details { margin-top:8px; } summary { cursor:pointer; color:var(--accent); }
 table { width:100%; border-collapse:separate; border-spacing:0; overflow:hidden; }
 th, td { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line); font-size:12.5px; white-space:nowrap; }
 th { color:var(--muted); font-weight:500; } tr:last-child td { border-bottom:0; }
-.bad { color:var(--bad); } .bar { width:120px; height:8px; border-radius:99px; background:var(--line); display:inline-block; vertical-align:middle; overflow:hidden; margin-right:6px; }
-.bar i { display:block; height:100%; background:var(--ok); } .bar i.warn { background:var(--warn); } .bar i.bad { background:var(--bad); }
+.bad { color:var(--bad); }
 pre { white-space:pre-wrap; word-break:break-all; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:8px; margin:6px 0; }
 .empty { padding:24px; text-align:center; background:var(--card); border:1px dashed var(--line); border-radius:10px; }
 `;
@@ -49,30 +48,18 @@ const ago = (iso) => {
   if (s < 60) return s + "s ago"; if (s < 3600) return Math.floor(s / 60) + "m ago";
   if (s < 86400) return Math.floor(s / 3600) + "h ago"; return Math.floor(s / 86400) + "d ago";
 };
-const until = (sec) => {
-  if (!sec) return "";
-  const s = Math.round(sec - Date.now() / 1000);
-  if (s <= 0) return "window reset since · outdated"; if (s < 3600) return "resets in " + Math.ceil(s / 60) + "m";
-  if (s < 86400) return "resets in " + Math.round(s / 3600) + "h"; return "resets in " + Math.round(s / 86400) + "d";
-};
 const copyBtn = (text) => '<button data-copy="' + esc(text) + '">copy</button>';
 const mask = (k) => k ? k.slice(0, 4) + "…" + k.slice(-4) : "none (any value)";
 const approx = (u) => u.estimated_requests ? "≈" : "";
 
-function bar(pct, resetAt) {
-  if (pct == null) return '<span class="muted">—</span>';
-  const stale = resetAt && resetAt < Date.now() / 1000;
-  const cls = stale ? "" : pct >= 90 ? "bad" : pct >= 70 ? "warn" : "";
-  return '<span class="bar"' + (stale ? ' style="opacity:.35"' : "") + '><i class="' + cls + '" style="width:' + Math.min(pct, 100) + '%"></i></span>' +
-    (stale ? '<span class="muted">' + pct.toFixed(0) + "%</span>" : pct.toFixed(0) + "%");
-}
-
 function depCard(d) {
   const u = d.usage;
   const accounts = Object.entries(u.by_account || {});
-  const curl = "curl " + d.base_url + "/chat/completions -H 'Content-Type: application/json'" +
+  const isAgent = d.provider === "agy";
+  const curl = "curl " + d.base_url + (isAgent ? "/tasks" : "/chat/completions") + " -H 'Content-Type: application/json'" +
     (d.api_key ? " -H 'Authorization: Bearer " + d.api_key + "'" : "") +
-    " -d '{\\"model\\":\\"" + d.model_id + "\\",\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"hi\\"}],\\"stream\\":true}'";
+    " -d '" + JSON.stringify(isAgent ? { task: "Say hello without tools", stream: true } :
+      { model: d.model_id, messages: [{ role: "user", content: "hi" }], stream: true }) + "'";
   return '<div class="dep ' + d.status + '">' +
     '<h3><span>' + esc(d.name) + '</span><span class="badge ' + d.status + '">' + d.status + '</span></h3>' +
     '<div class="kv">' +
@@ -120,13 +107,10 @@ function render() {
     ? DATA.records.map(depCard).join("")
     : '<div class="empty muted">No deployments yet. Start one with <span class="mono">cli2api codex &lt;model&gt; &lt;effort&gt;</span></div>';
   $("#accounts-section").hidden = !DATA.accounts.length;
-  const login = { live: '<span class="badge running">live</span>', ok: "", expired: ' <span class="bad">login expired</span>', missing: ' <span class="bad">no login</span>' };
-  $("#accounts").innerHTML = '<tr><th>account</th><th>plan</th><th>5-hour window</th><th>weekly</th><th>quota data</th></tr>' +
-    DATA.accounts.map((a) => '<tr><td>' + esc(a.label) + " " + (login[a.login] || "") +
-      '</td><td>' + esc(a.plan || "") + '</td><td>' + bar(a.usage?.fiveHourPercent, a.usage?.fiveHourResetAt) + ' <span class="muted">' + until(a.usage?.fiveHourResetAt) +
-      '</span></td><td>' + bar(a.usage?.weekPercent, a.usage?.weekResetAt) + ' <span class="muted">' + until(a.usage?.weekResetAt) +
-      '</span></td><td class="muted">' + (a.usage?.fetchedAt ? ago(new Date(a.usage.fetchedAt * 1000).toISOString()) : "—") + '</td></tr>').join("");
-
+  $("#accounts").innerHTML = '<tr><th>provider</th><th>alias</th><th>profile</th><th>last reported usage</th><th>running deployments</th></tr>' +
+    DATA.accounts.map((a) => '<tr><td>' + esc(a.provider) + '</td><td>' + esc(a.label) + '</td><td>' + esc(a.status) +
+      '</td><td>' + esc(a.quota || "—") +
+      '</td><td>' + esc(running.filter(d => d.provider === a.provider && d.accounts.includes(a.label)).map(d => d.name).join(", ") || "—") + '</td></tr>').join("");
   const open = JSON.parse(localStorage.getItem("cli2api-open") || "[]");
   document.querySelectorAll("details[data-key]").forEach((el) => {
     el.open = open.includes(el.dataset.key);
@@ -150,11 +134,11 @@ setInterval(() => { if (auto.checked) location.reload(); }, 5000);
 render();
 `;
 
-export function renderDashboard(records: DeploymentRecord[], accounts: CtcAccount[]): string {
+export function renderDashboard(records: DeploymentRecord[], accounts: AccountInfo[]): string {
   const data = JSON.stringify({
     generatedAt: new Date().toISOString(),
     records,
-    accounts: accounts.map(({ label, plan, login, usage }) => ({ label, plan, login, usage })),
+    accounts: accounts.map(({ provider, label, status, quota }) => ({ provider, label, status, quota })),
   }).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en">
@@ -174,7 +158,7 @@ export function renderDashboard(records: DeploymentRecord[], accounts: CtcAccoun
   <h2>APIs</h2>
   <div class="deps" id="deps"></div>
   <section id="accounts-section">
-    <h2>Codex accounts <span class="muted">(quota as last fetched by ctc)</span></h2>
+    <h2>Project accounts</h2>
     <table id="accounts"></table>
   </section>
 </main>
